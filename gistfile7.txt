@@ -1,0 +1,412 @@
+(function() {
+    'use strict';
+
+    console.log('[SabioX7 Hybrid] Modo: Câmera Real → Troca para Foto');
+
+    // ============================================
+    // 1. STATE MANAGEMENT
+    // ============================================
+    let mode = 'REAL_CAMERA'; // 'REAL_CAMERA' ou 'FAKE_IMAGE'
+    let realStream = null;
+    let fakeCanvas = null;
+    let fakeCtx = null;
+    let fakeStream = null;
+    let currentImage = null;
+    let injectedStreamActive = false;
+    let animFrameId = null;
+    let animationTime = 0;
+
+    // ============================================
+    // 2. INTERCEPTOR DO getUserMedia
+    // ============================================
+    const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+
+    navigator.mediaDevices.getUserMedia = async function(constraints) {
+        console.log('[getUserMedia] Interceptado - Modo atual:', mode);
+
+        // Fase 1: REAL_CAMERA - passa câmera real
+        if (mode === 'REAL_CAMERA') {
+            console.log('[getUserMedia] ✓ Usando câmera REAL (para liveness)');
+            realStream = await origGetUserMedia(constraints);
+
+            // Enriquece telemetria mesmo da câmera real
+            if (constraints?.video) {
+                realStream.getVideoTracks().forEach(track => {
+                    patchTrack(track, constraints);
+                });
+            }
+
+            return realStream;
+        }
+
+        // Fase 2: FAKE_IMAGE - injeta foto após passar no liveness
+        if (mode === 'FAKE_IMAGE') {
+            console.log('[getUserMedia] ⚠️ Trocando para modo FAKE_IMAGE (foto injetada)');
+
+            if (!fakeCanvas) {
+                setupFakeCanvas();
+            }
+
+            if (!animFrameId && currentImage) {
+                startFakeAnimation();
+            }
+
+            fakeStream = fakeCanvas.captureStream(30);
+            const videoTrack = fakeStream.getVideoTracks()[0];
+
+            if (videoTrack) {
+                patchTrack(videoTrack, constraints);
+            }
+
+            if (constraints?.audio && realStream) {
+                // Reutiliza áudio real se existir
+                realStream.getAudioTracks().forEach(t => fakeStream.addTrack(t));
+            }
+
+            injectedStreamActive = true;
+            console.log('[getUserMedia] ✓ Stream de foto injetado (1280x720)');
+            return fakeStream;
+        }
+
+        return origGetUserMedia(constraints);
+    };
+
+    // ============================================
+    // 3. SETUP DO CANVAS FAKE
+    // ============================================
+    function setupFakeCanvas() {
+        fakeCanvas = document.createElement('canvas');
+        fakeCanvas.width = 1280;
+        fakeCanvas.height = 720;
+        fakeCtx = fakeCanvas.getContext('2d', { alpha: false, desynchronized: true });
+        fakeCtx.fillStyle = '#000000';
+        fakeCtx.fillRect(0, 0, 1280, 720);
+        console.log('[Canvas] Fake canvas criado (1280x720)');
+    }
+
+    // ============================================
+    // 4. ANIMAÇÃO DO FAKE (mesma da versão anterior)
+    // ============================================
+    function startFakeAnimation() {
+        if (animFrameId) return;
+
+        (function animLoop() {
+            animationTime += 1;
+
+            if (currentImage && currentImage.complete && currentImage.naturalWidth > 0) {
+                const timeInSeconds = animationTime / 30;
+
+                // Mesmo sistema de animação
+                const breathingOffset = Math.sin(timeInSeconds * 0.4) * 2;
+                const headTilt = Math.sin(timeInSeconds * 0.25) * 1;
+                const breathingZoom = 1 + Math.sin(timeInSeconds * 0.3) * 0.005;
+                const faceRotation = Math.sin(timeInSeconds * 0.2) * 0.3;
+                const microTremor = Math.sin(timeInSeconds * 8) * 0.3;
+
+                const imgRatio = currentImage.naturalWidth / currentImage.naturalHeight;
+                const canvasRatio = 1280 / 720;
+                let baseW, baseH, baseX, baseY;
+
+                if (canvasRatio < imgRatio) {
+                    baseH = 720;
+                    baseW = baseH * imgRatio;
+                    baseX = (1280 - baseW) / 2;
+                    baseY = 0;
+                } else {
+                    baseW = 1280;
+                    baseH = baseW / imgRatio;
+                    baseX = 0;
+                    baseY = (720 - baseH) / 2;
+                }
+
+                fakeCtx.fillStyle = '#000000';
+                fakeCtx.fillRect(0, 0, 1280, 720);
+
+                fakeCtx.save();
+                fakeCtx.translate(640, 360);
+                fakeCtx.scale(breathingZoom, breathingZoom);
+                fakeCtx.rotate((faceRotation + microTremor) * Math.PI / 180);
+                fakeCtx.translate(-640, 360);
+
+                fakeCtx.drawImage(
+                    currentImage,
+                    baseX + headTilt + microTremor,
+                    baseY + breathingOffset,
+                    baseW,
+                    baseH
+                );
+
+                fakeCtx.restore();
+
+                // Micro-ruído
+                const frameTick = animationTime % 256;
+                fakeCtx.fillStyle = `rgba(${frameTick}, 0, 0, 0.0039)`;
+                fakeCtx.fillRect(0, 0, 1, 1);
+
+                // Piscar
+                const blinkCycle = timeInSeconds * 10;
+                const blinkPhase = (blinkCycle % 1);
+                if (blinkPhase > 0.95) {
+                    const blinkAmount = Math.sin((blinkPhase - 0.95) / 0.05 * Math.PI) * 0.3;
+                    fakeCtx.fillStyle = `rgba(0, 0, 0, ${blinkAmount})`;
+                    fakeCtx.fillRect(0, 300, 1280, 120);
+                }
+            }
+
+            animFrameId = requestAnimationFrame(animLoop);
+        })();
+    }
+
+    function stopFakeAnimation() {
+        if (animFrameId) {
+            cancelAnimationFrame(animFrameId);
+            animFrameId = null;
+        }
+        animationTime = 0;
+    }
+
+    // ============================================
+    // 5. PATCH DE TRACK
+    // ============================================
+    function patchTrack(track, constraints = {}) {
+        const facingMode = constraints?.video?.facingMode?.ideal || 'user';
+
+        const fakeSettings = {
+            width: 1280,
+            height: 720,
+            aspectRatio: 16 / 9,
+            frameRate: 30,
+            facingMode: typeof facingMode === 'string' ? facingMode : 'user',
+            resizeMode: 'none',
+            deviceId: 'camera-' + Math.random().toString(36).substr(2, 9),
+            groupId: 'group-' + Math.random().toString(36).substr(2, 9)
+        };
+
+        track.getSettings = () => ({ ...fakeSettings });
+        track.getCapabilities = () => ({
+            width: { min: 320, max: 1920 },
+            height: { min: 240, max: 1920 },
+            aspectRatio: { min: 0.5, max: 2.0 },
+            frameRate: { min: 1, max: 60 },
+            facingMode: ['user', 'environment'],
+            resizeMode: 'none',
+            deviceId: fakeSettings.deviceId,
+            groupId: fakeSettings.groupId
+        });
+
+        Object.defineProperty(track, 'label', {
+            get: () => fakeSettings.facingMode === 'user' ? 'Front Camera' : 'Back Camera',
+            configurable: true
+        });
+
+        return track;
+    }
+
+    // ============================================
+    // 6. MOCK enumerateDevices
+    // ============================================
+    const origEnumerateDevices = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+
+    navigator.mediaDevices.enumerateDevices = async function() {
+        const devices = await origEnumerateDevices();
+
+        return devices.map(device => {
+            if (device.kind === 'videoinput') {
+                return {
+                    ...device,
+                    label: 'Front Camera (1080p)',
+                    deviceId: 'camera-' + Math.random().toString(36).substr(2, 9),
+                    groupId: 'group-' + Math.random().toString(36).substr(2, 9)
+                };
+            }
+            return device;
+        });
+    };
+
+    // ============================================
+    // 7. BLOQUEIA TELEMETRIA
+    // ============================================
+    let originalFetch = window.fetch;
+    window.fetch = function(...args) {
+        if (args[0]) {
+            const url = args[0].toString();
+            if (url.includes('/api/v2/verifications/') && url.includes('/images')) {
+                return originalFetch(...args);
+            }
+            const blockedEndpoints = [
+                '/api/v2/events',
+                '/api/v2/telemetry',
+                '/api/v2/metrics',
+                '/api/v2/logs',
+                '/api/v2/device-fingerprint'
+            ];
+            if (blockedEndpoints.some(ep => url.includes(ep))) {
+                return Promise.resolve(new Response('{}', {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' }
+                }));
+            }
+        }
+        return originalFetch(...args);
+    };
+
+    // ============================================
+    // 8. UI CONTROLLER
+    // ============================================
+    var panel = document.createElement('div');
+    panel.style.cssText = [
+        'position: fixed !important',
+        'top: 10px !important',
+        'right: 10px !important',
+        'width: 200px !important',
+        'padding: 10px !important',
+        'background: rgba(17, 24, 32, 0.95) !important',
+        'border: 2px solid rgba(0, 229, 255, 0.4) !important',
+        'border-radius: 12px !important',
+        'color: #e8edf2 !important',
+        'font-family: monospace !important',
+        'font-size: 10px !important',
+        'z-index: 999999 !important',
+        'box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5) !important'
+    ].join(';');
+
+    let status = document.createElement('div');
+    status.textContent = '🟢 REAL CAMERA (Liveness)';
+    status.style.cssText = [
+        'color: #00ff88 !important',
+        'font-weight: bold !important',
+        'margin-bottom: 8px !important',
+        'font-size: 11px !important',
+        'padding: 6px !important',
+        'background: rgba(0, 255, 136, 0.1) !important',
+        'border-radius: 6px !important'
+    ].join(';');
+    panel.appendChild(status);
+
+    let infoText = document.createElement('div');
+    infoText.innerHTML = '<strong>SabioX7 Hybrid</strong><br/>1️⃣ Câmera Real (Liveness)<br/>2️⃣ Trocar para Foto<br/><br/><em>Fase 1: Mostra seu rosto</em>';
+    infoText.style.cssText = [
+        'font-size: 9px !important',
+        'line-height: 1.4 !important',
+        'color: #b8c4cf !important',
+        'margin-bottom: 8px !important'
+    ].join(';');
+    panel.appendChild(infoText);
+
+    let inputFile = document.createElement('input');
+    inputFile.type = 'file';
+    inputFile.accept = 'image/*';
+    inputFile.style.display = 'none';
+
+    let btnSelectPhoto = document.createElement('button');
+    btnSelectPhoto.textContent = '📸 Selecionar Foto';
+    btnSelectPhoto.style.cssText = [
+        'width: 100% !important',
+        'padding: 8px !important',
+        'background: rgba(0, 229, 255, 0.2) !important',
+        'color: #00e5ff !important',
+        'border: 1px solid rgba(0, 229, 255, 0.4) !important',
+        'border-radius: 6px !important',
+        'font-weight: bold !important',
+        'cursor: pointer !important',
+        'font-size: 10px !important',
+        'margin-bottom: 6px !important'
+    ].join(';');
+
+    btnSelectPhoto.addEventListener('click', () => inputFile.click());
+
+    let btnSwitch = document.createElement('button');
+    btnSwitch.textContent = '⚡ TROCAR PARA FOTO';
+    btnSwitch.disabled = true;
+    btnSwitch.style.cssText = [
+        'width: 100% !important',
+        'padding: 10px !important',
+        'background: rgba(255, 170, 0, 0.3) !important',
+        'color: #ffaa00 !important',
+        'border: 2px solid #ffaa00 !important',
+        'border-radius: 6px !important',
+        'font-weight: bold !important',
+        'cursor: not-allowed !important',
+        'font-size: 10px !important'
+    ].join(';');
+
+    btnSwitch.addEventListener('click', () => {
+        if (currentImage) {
+            mode = 'FAKE_IMAGE';
+            status.textContent = '🟡 FAKE IMAGE (Foto)';
+            status.style.background = 'rgba(255, 170, 0, 0.1)';
+            status.style.color = '#ffaa00';
+            btnSwitch.style.background = 'rgba(255, 85, 85, 0.3)';
+            btnSwitch.style.borderColor = '#ff5555';
+            btnSwitch.style.color = '#ff5555';
+            btnSwitch.textContent = '✓ TROCADO (Foto Ativa)';
+            btnSwitch.disabled = true;
+            console.log('[Mode] ✓ Trocado para FAKE_IMAGE - Foto será injetada na próxima request');
+        }
+    });
+
+    let currentImageUrl = null;
+
+    inputFile.addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+
+        if (currentImageUrl) URL.revokeObjectURL(currentImageUrl);
+
+        currentImageUrl = URL.createObjectURL(file);
+        const imgUrl = currentImageUrl;
+
+        currentImage = await new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = () => resolve(null);
+            img.src = imgUrl;
+        });
+
+        if (currentImage) {
+            if (!fakeCanvas) setupFakeCanvas();
+
+            // Desenha inicial no canvas fake
+            const imgRatio = currentImage.naturalWidth / currentImage.naturalHeight;
+            const canvasRatio = 1280 / 720;
+            let w, h, x, y;
+
+            if (canvasRatio < imgRatio) {
+                h = 720;
+                w = h * imgRatio;
+                x = (1280 - w) / 2;
+                y = 0;
+            } else {
+                w = 1280;
+                h = w / imgRatio;
+                x = 0;
+                y = (720 - h) / 2;
+            }
+
+            fakeCtx.drawImage(currentImage, x, y, w, h);
+
+            btnSelectPhoto.textContent = '✓ Foto Carregada';
+            btnSelectPhoto.disabled = true;
+            btnSwitch.disabled = false;
+            btnSwitch.style.cursor = 'pointer';
+            btnSwitch.style.background = 'linear-gradient(135deg, #ffaa00, #ff8800)';
+            btnSwitch.style.color = '#fff';
+
+            console.log('[Foto] ✓ Carregada e pronta para trocar');
+        }
+    });
+
+    panel.appendChild(inputFile);
+    panel.appendChild(btnSelectPhoto);
+    panel.appendChild(btnSwitch);
+    document.documentElement.appendChild(panel);
+
+    // Expõe função para trocar via console
+    window.__sabioSwitch = () => {
+        btnSwitch.click();
+    };
+
+    console.log('[SabioX7 Hybrid] ✓ Inicializado');
+    console.log('[SabioX7 Hybrid] Window.__sabioSwitch() para trocar para foto');
+
+})();
