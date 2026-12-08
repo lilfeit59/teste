@@ -1,0 +1,147 @@
+(function() {
+    'use strict';
+    console.log('[TEST-2] Bloqueando /events + /telemetry');
+
+    // ============================================
+    // TEST 2: BLOQUEIA /events + /telemetry
+    // ============================================
+    const origFetch = window.fetch;
+    window.fetch = function(...args) {
+        const url = args[0]?.toString?.() || '';
+
+        // ❌ BLOQUEIA /events OU /telemetry
+        if (url.includes('/api/v2/events') || url.includes('/api/v2/telemetry')) {
+            console.log('[TEST-2] Bloqueando:', url);
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve('') });
+        }
+
+        return origFetch(...args);
+    };
+
+    // ============================================
+    // UI
+    // ============================================
+    var F = document.createElement('div');
+    F.style.position = 'fixed';
+    F.style.top = '10px';
+    F.style.right = '10px';
+    F.style.width = '140px';
+    F.style.padding = '8px';
+    F.style.background = 'rgba(0, 0, 0, 0.85)';
+    F.style.borderRadius = '12px';
+    F.style.color = 'white';
+    F.style.zIndex = '9999';
+    F.style.fontSize = '12px';
+    F.style.fontFamily = 'sans-serif';
+    document.body.appendChild(F);
+
+    let isMinimized = false;
+    let minBtn = document.createElement('div');
+    minBtn.innerText = '[TEST-2] [−]';
+    minBtn.style.textAlign = 'center';
+    minBtn.style.fontWeight = 'bold';
+    minBtn.style.paddingBottom = '5px';
+    minBtn.style.cursor = 'pointer';
+    F.appendChild(minBtn);
+
+    let content = document.createElement('div');
+    F.appendChild(content);
+
+    minBtn.onclick = () => {
+        isMinimized = !isMinimized;
+        content.style.display = isMinimized ? 'none' : 'block';
+        minBtn.innerText = isMinimized ? '[+]' : '[TEST-2] [−]';
+        F.style.width = isMinimized ? '50px' : '140px';
+    };
+
+    let btnPhoto = document.createElement('button');
+    btnPhoto.innerText = 'Foto 📷';
+    btnPhoto.style.width = '100%';
+    btnPhoto.style.marginTop = '5px';
+    btnPhoto.style.padding = '8px';
+    btnPhoto.style.borderRadius = '6px';
+    btnPhoto.style.border = 'none';
+    btnPhoto.style.background = '#4CAF50';
+    btnPhoto.style.color = 'white';
+    btnPhoto.style.cursor = 'pointer';
+    content.appendChild(btnPhoto);
+
+    let btnDelete = document.createElement('button');
+    btnDelete.innerText = 'Excluir';
+    btnDelete.style.width = '100%';
+    btnDelete.style.marginTop = '5px';
+    btnDelete.style.display = 'none';
+    btnDelete.style.background = '#f44336';
+    btnDelete.style.color = 'white';
+    btnDelete.style.cursor = 'pointer';
+    content.appendChild(btnDelete);
+
+    let offsetX = 0, offsetY = 0, zoomLevel = 1;
+    let currentMediaUrl = null, currentImageObj = null;
+
+    function updateTransform() {
+        var target = document.querySelector('video#main-video');
+        if (target) target.style.transform = `scale(${zoomLevel}) translate(${offsetX}px, ${offsetY}px)`;
+    }
+
+    async function startImageStream() {
+        let videoEl = document.querySelector('video#main-video');
+        if (videoEl && currentImageObj) {
+            var canvas = document.createElement('canvas');
+            canvas.width = 720;
+            canvas.height = 1280;
+            let ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+
+            var imgRatio = currentImageObj.width / currentImageObj.height;
+            let drawW = 720, drawH = 720 / imgRatio;
+            let drawX = 0, drawY = (1280 - drawH) / 2;
+
+            (function loop() {
+                ctx.drawImage(currentImageObj, drawX, drawY, drawW, drawH);
+                requestAnimationFrame(loop);
+            })();
+
+            let stream = canvas.captureStream(30);
+            setTimeout(() => {
+                videoEl.srcObject = stream;
+                videoEl.play();
+                console.log('[TEST-2] ✓ Stream injetado');
+            }, 500);
+        }
+    }
+
+    btnPhoto.addEventListener('click', () => {
+        var input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*';
+        input.onchange = async (e) => {
+            let file = e.target.files[0];
+            if (file) {
+                currentMediaUrl = URL.createObjectURL(file);
+                currentImageObj = await new Promise(resolve => {
+                    let img = new Image();
+                    img.src = currentMediaUrl;
+                    img.onload = () => resolve(img);
+                    img.onerror = () => resolve(null);
+                });
+                if (currentImageObj) {
+                    startImageStream();
+                    btnPhoto.innerText = '✓ Pronto';
+                    btnDelete.style.display = 'block';
+                }
+            }
+        };
+        input.click();
+    });
+
+    btnDelete.addEventListener('click', () => {
+        if (currentMediaUrl) URL.revokeObjectURL(currentMediaUrl);
+        currentMediaUrl = null;
+        currentImageObj = null;
+        btnPhoto.innerText = 'Foto 📷';
+        btnDelete.style.display = 'none';
+    });
+
+    console.log('[TEST-2] ✓ Pronto - Bloqueando /events + /telemetry');
+
+})();
