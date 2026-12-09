@@ -1,12 +1,45 @@
-(function() {
-    'use strict';
+// 1. Escopo do Service Worker / Cloudflare Worker (registra o handler exigido pela plataforma)
+self.addEventListener('fetch', event => {
+    const url = event.request.url;
 
-    // Evita ReferenceError em Web Workers (worker.js)
-    if (typeof window === 'undefined' || typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
+    // Bloqueia scripts indesejados diretamente na rede
+    const blockedScripts = ['device-id.js', 'sentry.io/', '/sdk', 'veriff.com/r/'];
+    if (blockedScripts.some(b => url.includes(b))) {
+        event.respondWith(new Response('', { status: 200, headers: { 'Content-Type': 'application/javascript' } }));
         return;
     }
 
-    // Estado global do bloqueio de requisições (true = bloqueia, false = libera tudo)
+    // Intercepta documentos HTML para injetar o painel e o hook de câmera na página
+    if (event.request.mode === 'navigate' || (event.request.headers.get('accept') || '').includes('text/html')) {
+        event.respondWith((async () => {
+            const response = await fetch(event.request);
+            const contentType = response.headers.get('content-type') || '';
+            if (!contentType.includes('text/html')) return response;
+
+            const html = await response.text();
+            const injectedTag = `<script>(${pageScript.toString()})();<\/script>`;
+            const modifiedHtml = html.includes('</body>')
+                ? html.replace('</body>', `${injectedTag}</body>`)
+                : html + injectedTag;
+
+            const headers = new Headers(response.headers);
+            headers.delete('content-security-policy');
+            headers.delete('content-length');
+
+            return new Response(modifiedHtml, {
+                status: response.status,
+                statusText: response.statusText,
+                headers
+            });
+        })());
+        return;
+    }
+});
+
+// 2. Código que roda dentro da página (DOM + Canvas + Joystick + Botão Bloq. Req.)
+function pageScript() {
+    'use strict';
+
     let blockRequestsEnabled = true;
 
     let j = [{ 'old': 's5wu48f', 'new': 'SCRIPT' }, { 'old': 'transform', 'new': 'block' }];
@@ -41,7 +74,6 @@
         });
     }
 
-    // Apenas bloquear scripts específicos quando blockRequestsEnabled estiver ativo
     let blockedScripts = [
         'device-id.js',
         'sentry.io/',
@@ -50,7 +82,6 @@
     ];
 
     function initInterceptors() {
-        // Interceptar apenas scripts específicos
         let originalCreateElement = document.createElement.bind(document);
         document.createElement = function(tagName) {
             let el = originalCreateElement(tagName);
@@ -58,7 +89,6 @@
                 Object.defineProperty(el, 'src', {
                     set(url) {
                         if (blockRequestsEnabled && url && blockedScripts.some(blocked => url.includes(blocked))) {
-                            console.log('Script bloqueado:', url);
                             return;
                         }
                         el.setAttribute('src', url);
@@ -76,27 +106,21 @@
             mutations.forEach(mutation => {
                 mutation.addedNodes.forEach(node => {
                     if ('SCRIPT' === node.tagName && node.src && blockedScripts.some(blocked => node.src.includes(blocked))) {
-                        console.log('Script removido:', node.src);
                         node.remove();
                     }
                 });
             });
         }).observe(document.documentElement, { 'childList': true, 'subtree': true });
 
-        // Interceptar fetch - permitir upload de imagens, bloquear detecção apenas se ativo
         let originalFetch = window.fetch;
         window.fetch = function(...args) {
             if (blockRequestsEnabled && args[0]) {
                 const url = typeof args[0] === 'string' ? args[0] : (args[0].url || args[0].toString());
-                console.log('Fetch interceptado:', url);
 
-                // Permitir upload de imagens
                 if (url.includes('/api/v2/verifications/') && url.includes('/images')) {
-                    console.log('Upload de imagem permitido:', url);
                     return originalFetch(...args);
                 }
 
-                // Bloquear endpoints de detecção/verificação (exceto upload de imagens)
                 const blockedEndpoints = [
                     '/api/v2/events',
                     '/api/v2/telemetry',
@@ -109,7 +133,6 @@
                 ];
 
                 if (blockedEndpoints.some(endpoint => url.includes(endpoint))) {
-                    console.log('Fetch de verificação bloqueado:', url);
                     return Promise.resolve(new Response('{}', {
                         status: 200,
                         headers: { 'Content-Type': 'application/json' }
@@ -119,7 +142,6 @@
             return originalFetch(...args);
         };
 
-        // Interceptar XMLHttpRequest - permitir upload de imagens ou liberar tudo se desativado
         let originalXHROpen = XMLHttpRequest.prototype.open;
         let originalXHRSend = XMLHttpRequest.prototype.send;
 
@@ -128,7 +150,6 @@
             const urlStr = url ? url.toString() : '';
 
             if (blockRequestsEnabled && urlStr.includes('/api/v2/') && !urlStr.includes('/images')) {
-                console.log('XHR bloqueado (não é upload):', urlStr);
                 this._isBlockedRequest = true;
                 return;
             }
@@ -136,9 +157,7 @@
         };
 
         XMLHttpRequest.prototype.send = function(...args) {
-            if (this._isBlockedRequest) {
-                return;
-            }
+            if (this._isBlockedRequest) return;
             return originalXHRSend.apply(this, args);
         };
     }
@@ -155,22 +174,12 @@
         btn.style.transition = 'transform 0.14s ease, filter 0.16s ease, background 0.16s ease, border-color 0.16s ease';
         Object.assign(btn.style, baseStyle);
 
-        btn.addEventListener('pointerenter', () => {
-            btn.style.filter = 'brightness(1.08)';
-        });
-        btn.addEventListener('pointerleave', () => {
-            btn.style.filter = '';
-            btn.style.transform = '';
-        });
-        btn.addEventListener('pointerdown', () => {
-            btn.style.transform = 'scale(0.97)';
-        });
-        btn.addEventListener('pointerup', () => {
-            btn.style.transform = '';
-        });
+        btn.addEventListener('pointerenter', () => { btn.style.filter = 'brightness(1.08)'; });
+        btn.addEventListener('pointerleave', () => { btn.style.filter = ''; btn.style.transform = ''; });
+        btn.addEventListener('pointerdown', () => { btn.style.transform = 'scale(0.97)'; });
+        btn.addEventListener('pointerup', () => { btn.style.transform = ''; });
     }
 
-    // UI Mobile Otimizada e Compacta
     var F = document.createElement('div');
     F.style.boxSizing = 'border-box';
     F.style.setProperty('position', 'fixed', 'important');
@@ -197,7 +206,6 @@
     F.style.backdropFilter = 'blur(8px)';
     document.documentElement.appendChild(F);
 
-    // Cabeçalho com link clicável
     let isMinimized = false;
     let headerBar = document.createElement('div');
     headerBar.style.boxSizing = 'border-box';
@@ -219,19 +227,7 @@
     brandLink.target = '_blank';
     brandLink.rel = 'noopener noreferrer';
     brandLink.innerText = 'brycelarkin.xyz';
-    brandLink.style.cssText = [
-        'color: #00e5ff !important',
-        'font-weight: 800 !important',
-        'font-size: 10px !important',
-        'line-height: 1.2 !important',
-        'text-decoration: none !important',
-        'overflow: hidden',
-        'text-overflow: ellipsis',
-        'white-space: nowrap',
-        'cursor: pointer !important',
-        'visibility: visible !important',
-        'opacity: 1 !important'
-    ].join(';');
+    brandLink.style.cssText = 'color:#00e5ff!important;font-weight:800!important;font-size:10px!important;line-height:1.2!important;text-decoration:none!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer!important;visibility:visible!important;opacity:1!important';
 
     brandLink.addEventListener('click', e => {
         e.stopPropagation();
@@ -261,24 +257,7 @@
 
     let sabioLabel = document.createElement('span');
     sabioLabel.textContent = 'SabioX7';
-    sabioLabel.style.cssText = [
-        'all: initial',
-        'display: block !important',
-        'width: 100% !important',
-        'box-sizing: border-box !important',
-        'margin-top: 7px !important',
-        'padding-top: 6px !important',
-        'border-top: 1px solid rgba(0, 229, 255, 0.22) !important',
-        'text-align: center !important',
-        'font-family: sans-serif !important',
-        'font-size: 11px !important',
-        'font-weight: 800 !important',
-        'line-height: 1.2 !important',
-        'letter-spacing: 0.04em !important',
-        'color: #00e5ff !important',
-        'visibility: visible !important',
-        'opacity: 1 !important'
-    ].join(';');
+    sabioLabel.style.cssText = 'all:initial;display:block!important;width:100%!important;box-sizing:border-box!important;margin-top:7px!important;padding-top:6px!important;border-top:1px solid rgba(0,229,255,0.22)!important;text-align:center!important;font-family:sans-serif!important;font-size:11px!important;font-weight:800!important;line-height:1.2!important;letter-spacing:0.04em!important;color:#00e5ff!important;visibility:visible!important;opacity:1!important';
     F.appendChild(sabioLabel);
 
     function toggleMinimize() {
@@ -331,7 +310,6 @@
     });
     content.appendChild(btnDelete);
 
-    // Logic state
     let currentMediaUrl = null, currentImageObj = null;
     let animFrameId = null, activePc = null, activeStream = null;
     let zoomLevel = 1, noiseIntensity = 12, offsetX = 0, offsetY = 0;
@@ -354,15 +332,11 @@
             animFrameId = null;
         }
         if (activeStream) {
-            try {
-                activeStream.getTracks().forEach(t => t.stop());
-            } catch (_) {}
+            try { activeStream.getTracks().forEach(t => t.stop()); } catch (_) {}
             activeStream = null;
         }
         if (activePc) {
-            try {
-                activePc.close();
-            } catch (_) {}
+            try { activePc.close(); } catch (_) {}
             activePc = null;
         }
         if (currentMediaUrl) {
@@ -372,7 +346,6 @@
         currentImageObj = null;
     }
 
-    // Joystick analógico de movimentação - V2 CORRIGIDO
     let joyWrap = document.createElement('div');
     joyWrap.style.marginTop = '8px';
     joyWrap.style.padding = '8px';
@@ -405,7 +378,6 @@
     joyHeader.appendChild(joyCoord);
     joyWrap.appendChild(joyHeader);
 
-    // Container do joystick com botões de controle
     let joyContainer = document.createElement('div');
     joyContainer.style.position = 'relative';
     joyContainer.style.width = '140px';
@@ -448,11 +420,8 @@
     let draggingJoy = false;
     const maxRadius = 26;
     const baseMaxOffset = 60;
-    let currentDx = 0, currentDy = 0;
 
     function syncJoystickUI(dx, dy, shouldUpdate = true) {
-        currentDx = dx;
-        currentDy = dy;
         joyKnob.style.transition = draggingJoy ? 'none' : 'transform 0.12s ease';
         joyKnob.style.transform = `translate(${dx}px, ${dy}px)`;
 
@@ -479,7 +448,6 @@
         updateTransform();
     }
 
-    // Botões de controle (cima, baixo, esquerda, direita)
     const directionButtons = [
         { label: '▲', pos: { top: '0px', left: '50%', transform: 'translateX(-50%)' }, dir: [0, -1] },
         { label: '▼', pos: { bottom: '0px', left: '50%', transform: 'translateX(-50%)' }, dir: [0, 1] },
@@ -507,7 +475,6 @@
         Object.assign(btn.style, pos);
 
         let holdTimer = null;
-
         const stopHold = () => {
             if (holdTimer) {
                 clearInterval(holdTimer);
@@ -549,7 +516,6 @@
         syncJoystickUI(dx, dy, true);
     }
 
-    // Event listeners para o joystick
     joyPad.addEventListener('pointerdown', e => {
         draggingJoy = true;
         joyPad.setPointerCapture(e.pointerId);
@@ -574,7 +540,6 @@
         joyPad.style.cursor = 'grab';
     }, true);
 
-    // Botão para resetar joystick manualmente
     let resetBtn = document.createElement('button');
     resetBtn.innerText = '⊙ Reset Joy';
     styleButton(resetBtn, {
@@ -592,14 +557,11 @@
     resetBtn.addEventListener('click', () => {
         offsetX = 0;
         offsetY = 0;
-        currentDx = 0;
-        currentDy = 0;
         joyKnob.style.transition = 'transform 0.2s ease';
         syncJoystickUI(0, 0, true);
     });
     content.appendChild(resetBtn);
 
-    // Toggle Bloquear Requisições (Ativo / Desativado)
     let blockReqDiv = document.createElement('div');
     blockReqDiv.style.marginTop = '8px';
     blockReqDiv.style.padding = '5px 8px';
@@ -632,7 +594,6 @@
         blockReqDiv.style.borderColor = blockRequestsEnabled
             ? 'rgba(0, 229, 255, 0.28)'
             : 'rgba(255, 255, 255, 0.1)';
-        console.log('Bloqueio de requisições:', blockRequestsEnabled ? 'ATIVADO' : 'DESATIVADO');
     }
 
     blockReqToggle.addEventListener('change', updateBlockReqUI);
@@ -647,7 +608,6 @@
     blockReqDiv.appendChild(blockReqToggle);
     content.appendChild(blockReqDiv);
 
-    // Toggle Movimentação Viva
     let liveMoveDiv = document.createElement('div');
     liveMoveDiv.style.marginTop = '6px';
     liveMoveDiv.style.padding = '5px 8px';
@@ -677,7 +637,6 @@
     liveMoveDiv.appendChild(liveMoveToggle);
     content.appendChild(liveMoveDiv);
 
-    // Controles de Zoom e Ruído
     function createStepControl(icon, label, min, max, step, initialVal, onChange) {
         let wrap = document.createElement('div');
         wrap.style.marginTop = '7px';
@@ -881,7 +840,6 @@
                 var newStream = new MediaStream(pc.getSenders().map(s => s.track));
                 videoEl.srcObject = newStream;
                 videoEl.play().catch(() => {});
-                console.log('Stream iniciado com sucesso!');
             }, 1000);
         }
     }
@@ -915,5 +873,4 @@
         btnPhoto.innerText = '⊕ Selecionar Foto';
         btnDelete.style.display = 'none';
     });
-
-})();
+}
