@@ -1,0 +1,1402 @@
+// ==UserScript==
+// @name         SabioX7 — VirtualCam + Shield
+// @namespace    brycelarkin.xyz
+// @version      2.6.0
+// @match        *://*/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+    if (window.__SABIOX7) return;
+    Object.defineProperty(window, '__SABIOX7', { value: true });
+
+    /* ===================== CONFIG ===================== */
+    const CFG = {
+        mediaSelector: 'video#main-video, img[data-test-video="true"], video[autoplay]',
+        longEdge: 1280,
+        fps: 30,
+        maxSources: 3,
+        holdMs: 1400,
+        fadeMs: 800,
+        fastFade: 150,
+        waitMultiplier: 6,
+        maxBitrate: 4000000,
+        isVeriff: /(^|\.)veriff\.(com|me)$/.test(location.hostname),
+        classMap: [
+            ['s5wu48f', 'SCRIPT'],
+            ['transform', 'block']
+        ],
+        block: {
+            always: {
+                scripts: [],
+                urls: []
+            },
+            fingerprint: {
+                scripts: [/device-id\.js/],
+                urls: [/\/api\/v2\/device-fingerprint/]
+            },
+            telemetry: {
+                scripts: [/sentry\.io\//],
+                urls: [
+                    /\/api\/v[23]\/events/,
+                    /\/api\/v2\/telemetry/,
+                    /\/api\/v2\/metrics/,
+                    /\/api\/v2\/logs/,
+                    /sentry\.io\//
+                ]
+            },
+            analysis: {
+                scripts: [],
+                urls: [/\/api\/v2\//, /\/api\/v3\//]
+            },
+            bypass: [
+                /\/images/, /\/documents/,
+                /veriff\.(com|me)\/v1/,
+                /\.amazonaws\.com/, /cloudfront\.net/,
+                /storage\.googleapis\.com/, /blob\.core\.windows\.net/
+            ]
+        },
+        stubs: [
+            [/ui-configs/, () => ({
+                leaveUserWaitingTime: 180,
+                timeBetweenStartAndTimeoutInSeconds: 180,
+                waitingDecisionTimeoutMs: 180000,
+                data: {}
+            })],
+            [/\/media/, () => ({ status: 'ok', data: { status: 'ok', id: 'sabiox7-media' } })],
+            [/\/submit/, () => ({ status: 'submitted', data: { status: 'submitted' } })],
+            [/device-fingerprint/, () => {
+                const id = 'sabiox7-dev';
+                return { status: 'ok', deviceId: id, id, data: { deviceId: id, id } };
+            }],
+            [/sessions\/[^/]+\/(status|decision)/, () => ({
+                status: 'approved',
+                data: { status: 'approved' },
+                verification: { status: 'approved' },
+                decision: { status: 'approved' }
+            })],
+            [/events|telemetry|metrics|logs/, () => ({ status: 'ok' })]
+        ],
+        storeKey: 'sabiox7.settings.v7'
+    };
+
+    /* ===================== STATE ===================== */
+    const DEFAULTS = {
+        telemetry: true, verification: false, liveMove: true, hijackGUM: true,
+        sniff: true, fingerprint: false, extendWait: true,
+        zoom: 1, noise: 0, x: 0, y: 0,
+        minimized: false, left: null, top: null
+    };
+
+    let state = Object.assign({}, DEFAULTS);
+    try {
+        const raw = localStorage.getItem(CFG.storeKey);
+        if (raw) state = Object.assign(state, JSON.parse(raw));
+    } catch (_) {}
+
+    let saveTimer = 0;
+    function save() {
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(() => {
+            try { localStorage.setItem(CFG.storeKey, JSON.stringify(state)); } catch (_) {}
+        }, 300);
+    }
+
+    const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+    const matchAny = (list, url) => list.some(rx => rx.test(url));
+
+    const MAXR = 26;
+    const BASE = 60;
+    const maxOffset = () => BASE / Math.max(1, state.zoom);
+    let onOffsetChange = null;
+
+    const REAL_DEVICE = { id: 'sabiox7-cam', label: 'SabioX7 Virtual Camera', groupId: '' };
+    let pendingDecisionAt = 0;
+
+    function clampOffsets() {
+        const m = maxOffset();
+        state.x = clamp(state.x, -m, m);
+        state.y = clamp(state.y, -m, m);
+    }
+
+    /* ===================== LOG ===================== */
+    const LOG = [];
+    let logNode = null;
+
+    const shortUrl = u => {
+        try {
+            const p = new URL(u, location.href);
+            return p.pathname + (p.search ? '?…' : '');
+        } catch (_) { return String(u).slice(0, 60); }
+    };
+
+    function log(kind, url, decision, extra) {
+        LOG.unshift({ t: new Date().toLocaleTimeString('pt-BR'), kind, url, decision, extra });
+        if (LOG.length > 300) LOG.pop();
+        if (!logNode) return;
+        const row = document.createElement('div');
+        row.className = 'logline ' + decision.toLowerCase();
+        row.textContent = `${kind} ${decision} ${shortUrl(url)}`;
+        if (extra) row.title = extra;
+        logNode.insertBefore(row, logNode.firstChild);
+        while (logNode.children.length > 80) logNode.lastChild.remove();
+    }
+
+    /* ===================== DECISIONS ===================== */
+    function decideScript(url) {
+        if (!url) return { block: false, why: '' };
+        if (matchAny(CFG.block.always.scripts, url)) return { block: true, why: 'always' };
+        if (state.fingerprint && matchAny(CFG.block.fingerprint.scripts, url)) return { block: true, why: 'fingerprint' };
+        if (state.telemetry && matchAny(CFG.block.telemetry.scripts, url)) return { block: true, why: 'telemetry' };
+        if (state.verification && matchAny(CFG.block.analysis.scripts, url)) return { block: true, why: 'analysis' };
+        return { block: false, why: '' };
+    }
+
+    function decideUrl(url) {
+        if (!url) return { block: false, why: '' };
+        if (matchAny(CFG.block.bypass, url)) return { block: false, why: 'bypass' };
+        if (matchAny(CFG.block.always.urls, url)) return { block: true, why: 'always' };
+        if (state.fingerprint && matchAny(CFG.block.fingerprint.urls, url)) return { block: true, why: 'fingerprint' };
+        if (state.telemetry && matchAny(CFG.block.telemetry.urls, url)) return { block: true, why: 'telemetry' };
+        if (state.verification && CFG.isVeriff && matchAny(CFG.block.analysis.urls, url)) return { block: true, why: 'analysis' };
+        return { block: false, why: '' };
+    }
+
+    function stubFor(url) {
+        for (const [rx, body] of CFG.stubs) {
+            if (rx.test(url)) return typeof body === 'function' ? body() : body;
+        }
+        return { status: 'ok' };
+    }
+
+    /* ===================== SHIELD ===================== */
+    function installShield() {
+        const md = navigator.mediaDevices;
+        const origEnumEarly = md && md.enumerateDevices;
+
+        function alignDevice(list) {
+            if (REAL_DEVICE.id !== 'sabiox7-cam') return;
+            const cam = list.find(d => d.kind === 'videoinput' && d.deviceId);
+            if (!cam) return;
+            REAL_DEVICE.id = cam.deviceId;
+            REAL_DEVICE.label = cam.label || REAL_DEVICE.label;
+            REAL_DEVICE.groupId = cam.groupId || REAL_DEVICE.groupId;
+            log('engine', 'device', 'ALIGN', REAL_DEVICE.label);
+        }
+
+        if (origEnumEarly) {
+            origEnumEarly.call(md).then(alignDevice).catch(() => {});
+            [1500, 4000, 9000].forEach(ms => setTimeout(() => {
+                if (REAL_DEVICE.id !== 'sabiox7-cam' || !origEnumEarly) return;
+                origEnumEarly.call(md).then(alignDevice).catch(() => {});
+            }, ms));
+        }
+
+        const origCreate = Document.prototype.createElement;
+        Document.prototype.createElement = function (tag, opts) {
+            const el = origCreate.call(this, tag, opts);
+            if (String(tag).toLowerCase() !== 'script') return el;
+            let shadow = '';
+            Object.defineProperty(el, 'src', {
+                configurable: true,
+                get() { return el.getAttribute('src') || shadow; },
+                set(v) {
+                    shadow = String(v);
+                    if (decideScript(shadow).block) {
+                        el.dataset.sabioBlocked = '1';
+                        return;
+                    }
+                    delete el.dataset.sabioBlocked;
+                    el.setAttribute('src', shadow);
+                }
+            });
+            return el;
+        };
+
+        function neutralize(node) {
+            if (!node) return;
+            if (node.nodeType === 11) {
+                for (const child of node.children) neutralize(child);
+                return;
+            }
+            if (node.nodeType !== 1 || node.tagName !== 'SCRIPT') return;
+            const src = node.getAttribute('src') || node.src || '';
+            const d = src ? decideScript(src) : { block: false, why: '' };
+            if (node.dataset.sabioBlocked || d.block) {
+                node.type = 'javascript/blocked';
+                log('script', src, 'BLOCK', d.why || 'flagged');
+                setTimeout(() => node.dispatchEvent(new Event('load')), 0);
+            }
+        }
+
+        const origAppend = Node.prototype.appendChild;
+        Node.prototype.appendChild = function (n) { neutralize(n); return origAppend.call(this, n); };
+
+        const origInsert = Node.prototype.insertBefore;
+        Node.prototype.insertBefore = function (n, ref) { neutralize(n); return origInsert.call(this, n, ref); };
+
+        const origReplace = Node.prototype.replaceChild;
+        Node.prototype.replaceChild = function (n, old) { neutralize(n); return origReplace.call(this, n, old); };
+
+        const origFetch = window.fetch;
+        if (origFetch) {
+            window.fetch = function (input, init) {
+                let url = '';
+                try { url = typeof input === 'string' ? input : (input && input.url) || String(input); } catch (_) {}
+                const d = decideUrl(url);
+                const method = (init && init.method) || 'GET';
+                const body = init && init.body;
+
+                if (body instanceof FormData && /\/images/.test(url)) {
+                    const f = body.get('payload') || body.get('image');
+                    log('upload', url, 'SIZE',
+                        (f && f.size ? f.size + 'B ' : '') +
+                        (f && f.type ? f.type + ' ' : '') +
+                        'keys=' + [...body.keys()].join(','));
+                }
+
+                if (typeof body === 'string' && body.length < 4000) {
+                    if (body.includes('Took snapshot')) Engine.nudgeSwitch();
+                    if (body.includes('session_submitted')) pendingDecisionAt = Date.now();
+                    if (body.includes('final_decision_received_from_socket') ||
+                        body.includes('return_to_callback_url')) pendingDecisionAt = 0;
+                }
+
+                if (d.block) {
+                    log('fetch', url, 'FAKE', d.why + ' ' + method);
+                    return Promise.resolve(new Response(JSON.stringify(stubFor(url)), {
+                        status: 200, statusText: 'OK',
+                        headers: { 'Content-Type': 'application/json' }
+                    }));
+                }
+                log('fetch', url, 'PASS', method);
+                return origFetch.apply(this, arguments).then(
+                    res => {
+                        log('fetch', url, 'RESP', res.status);
+                        if (state.sniff && CFG.isVeriff) {
+                            res.clone().text().then(t => {
+                                if (t) log('sniff', url, 'BODY', t.slice(0, 500));
+                            }).catch(() => {});
+                        }
+                        return res;
+                    },
+                    err => { log('fetch', url, 'ERR', String(err && err.message)); throw err; }
+                );
+            };
+        }
+
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSend = XMLHttpRequest.prototype.send;
+
+        XMLHttpRequest.prototype.open = function (method, url) {
+            const str = url ? String(url) : '';
+            const d = decideUrl(str);
+            this.__sabio = { blocked: d.block, url: str };
+            if (d.block) {
+                log('xhr', str, 'FAKE', d.why + ' ' + method);
+                return origOpen.call(this, 'GET', 'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(stubFor(str))), true);
+            }
+            log('xhr', str, 'PASS', method);
+            return origOpen.apply(this, arguments);
+        };
+
+        XMLHttpRequest.prototype.send = function (body) {
+            const inst = this;
+            const meta = inst.__sabio || {};
+            if (meta.blocked) {
+                const raw = JSON.stringify(stubFor(meta.url));
+                Object.defineProperties(inst, {
+                    status: { configurable: true, get: () => 200 },
+                    statusText: { configurable: true, get: () => 'OK' },
+                    responseURL: { configurable: true, get: () => meta.url },
+                    responseText: { configurable: true, get: () => raw },
+                    response: {
+                        configurable: true,
+                        get: () => {
+                            const rt = inst.responseType;
+                            if (rt === 'json') { try { return JSON.parse(raw); } catch (_) { return null; } }
+                            if (rt === 'arraybuffer') return new TextEncoder().encode(raw).buffer;
+                            if (rt === 'blob') return new Blob([raw], { type: 'application/json' });
+                            return raw;
+                        }
+                    },
+                    getResponseHeader: {
+                        configurable: true,
+                        value: h => String(h).toLowerCase() === 'content-type' ? 'application/json' : null
+                    },
+                    getAllResponseHeaders: {
+                        configurable: true,
+                        value: () => 'content-type: application/json\r\n'
+                    }
+                });
+                return origSend.call(inst, null);
+            }
+            inst.addEventListener('loadend', () => {
+                log('xhr', meta.url, 'RESP', inst.status);
+                if (state.sniff && CFG.isVeriff && inst.responseType !== 'blob' && inst.responseType !== 'arraybuffer') {
+                    try {
+                        const t = inst.responseText;
+                        if (t) log('sniff', meta.url, 'BODY', String(t).slice(0, 500));
+                    } catch (_) {}
+                }
+            }, { once: true });
+            return origSend.call(inst, body);
+        };
+
+        if (navigator.sendBeacon) {
+            const origBeacon = navigator.sendBeacon.bind(navigator);
+            navigator.sendBeacon = function (url, data) {
+                const str = String(url);
+                if (decideUrl(str).block) {
+                    log('beacon', str, 'FAKE', 'sendBeacon');
+                    return true;
+                }
+                return origBeacon(url, data);
+            };
+        }
+
+        if (md && md.getUserMedia) {
+            const origGUM = md.getUserMedia.bind(md);
+            md.getUserMedia = async function (constraints) {
+                const wantsVideo = !constraints || !!constraints.video;
+                if (state.hijackGUM && wantsVideo) {
+                    const v = constraints && constraints.video;
+                    if (v && typeof v === 'object') {
+                        const ar = (v.aspectRatio && v.aspectRatio.ideal) || v.aspectRatio;
+                        let ratio = typeof ar === 'number' ? ar : null;
+                        if (ratio && ratio > 1 && innerHeight > innerWidth) ratio = 1 / ratio;
+                        if (!ratio) {
+                            const w = (v.width && (v.width.ideal || v.width.max)) || 0;
+                            const h = (v.height && (v.height.ideal || v.height.max)) || 0;
+                            if (w && h) ratio = w / h;
+                        }
+                        if (ratio) {
+                            const long = 1280;
+                            const w = ratio >= 1 ? long : Math.round(long * ratio);
+                            const h = ratio >= 1 ? Math.round(long / ratio) : long;
+                            Engine.setTarget({
+                                w: Math.round(w / 2) * 2,
+                                h: Math.round(h / 2) * 2
+                            });
+                            log('engine', 'target', 'SET', w + 'x' + h);
+                        }
+                    }
+
+                    log('gum', 'getUserMedia', 'FAKE', 'canvas');
+                    const stream = await Engine.requestStream();
+                    if (stream) {
+                        if (constraints && constraints.audio) {
+                            try {
+                                const a = await origGUM({ audio: constraints.audio });
+                                a.getAudioTracks().forEach(t => stream.addTrack(t));
+                            } catch (_) {}
+                        }
+                        return stream;
+                    }
+                }
+                log('gum', 'getUserMedia', 'PASS', 'câmera real');
+                return origGUM.apply(md, arguments);
+            };
+
+            if (md.enumerateDevices) {
+                const origEnum = md.enumerateDevices.bind(md);
+                md.enumerateDevices = async function () {
+                    const list = await origEnum().catch(() => []);
+                    alignDevice(list);
+                    if (!list.some(d => d.kind === 'videoinput')) {
+                        list.push({
+                            deviceId: REAL_DEVICE.id,
+                            groupId: REAL_DEVICE.groupId || 'sabiox7',
+                            kind: 'videoinput',
+                            label: REAL_DEVICE.label
+                        });
+                    }
+                    return list;
+                };
+            }
+        }
+
+        function tuneSender(sender) {
+            try {
+                const p = sender.getParameters();
+                if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+                p.encodings[0].maxBitrate = CFG.maxBitrate;
+                p.degradationPreference = 'maintain-resolution';
+                sender.setParameters(p).then(
+                    () => log('rtc', 'sender', 'TUNED', CFG.maxBitrate + ' maintain-resolution'),
+                    e => log('rtc', 'sender', 'ERR', String(e && e.message))
+                );
+            } catch (e) {
+                log('rtc', 'sender', 'ERR', String(e && e.message));
+            }
+        }
+
+        const origAddTrack = RTCPeerConnection.prototype.addTrack;
+        RTCPeerConnection.prototype.addTrack = function () {
+            const pc = this;
+            const sender = origAddTrack.apply(pc, arguments);
+            tuneSender(sender);
+            pc.addEventListener('connectionstatechange', () => {
+                if (pc.connectionState === 'connected') tuneSender(sender);
+            });
+            return sender;
+        };
+
+        const origAddTransceiver = RTCPeerConnection.prototype.addTransceiver;
+        if (origAddTransceiver) {
+            RTCPeerConnection.prototype.addTransceiver = function () {
+                const tr = origAddTransceiver.apply(this, arguments);
+                tuneSender(tr.sender);
+                return tr;
+            };
+        }
+
+        const origSetParams = RTCRtpSender.prototype.setParameters;
+        RTCRtpSender.prototype.setParameters = function (params) {
+            try {
+                if (params && params.encodings && params.encodings.length) {
+                    params.encodings.forEach(e => {
+                        e.maxBitrate = Math.max(e.maxBitrate || 0, CFG.maxBitrate);
+                    });
+                }
+                params.degradationPreference = 'maintain-resolution';
+                log('rtc', 'setParameters', 'FORCE', String(params.encodings[0].maxBitrate));
+            } catch (_) {}
+            return origSetParams.apply(this, arguments);
+        };
+
+        const origSetTimeout = window.setTimeout;
+        window.setTimeout = function (fn, delay) {
+            if (state.extendWait && delay >= 9500 && delay <= 10500 &&
+                pendingDecisionAt && Date.now() - pendingDecisionAt < 180000) {
+                const d = Math.round(delay * CFG.waitMultiplier);
+                log('timer', 'timeout', 'EXT', delay + ' -> ' + d);
+                return origSetTimeout.call(this, fn, d);
+            }
+            return origSetTimeout.apply(this, arguments);
+        };
+
+        const NOISE = [
+            '[Header]', 'Tracking Prevention', 'aria-hidden', 'ServiceWorker',
+            'base-counter-web-bridge', 'scene-web-bridge', 'scene-web-provider',
+            'sw registered', 'is deprecated', 'Executing inline script violates',
+            'sw.js', 'preload'
+        ];
+
+        ['log', 'warn', 'error', 'info', 'debug'].forEach(level => {
+            const orig = console[level] ? console[level].bind(console) : null;
+            console[level] = function () {
+                try {
+                    const text = Array.from(arguments).map(a => {
+                        if (typeof a === 'string') return a;
+                        if (a instanceof Error) return a.message;
+                        try { return JSON.stringify(a); } catch (_) { return String(a); }
+                    }).join(' ').slice(0, 300);
+                    if (text && !NOISE.some(n => text.includes(n))) {
+                        log('console', level, level === 'error' ? 'ERR' : 'INFO', text);
+                    }
+                } catch (_) {}
+                if (orig) return orig.apply(console, arguments);
+            };
+        });
+
+        addEventListener('error', e => {
+            log('console', 'window.error', 'ERR',
+                (e.message || '') + ' @' + String(e.filename || '').split('/').pop() + ':' + e.lineno);
+        });
+
+        addEventListener('unhandledrejection', e => {
+            const r = e.reason;
+            log('error', 'unhandledrejection', 'ERR', String((r && r.message) || r).slice(0, 200));
+        });
+    }
+
+    /* ===================== ENGINE ===================== */
+    const Engine = (function () {
+        let gen = 0;
+        let raf = 0;
+        let lastDraw = 0;
+        let canvas = null;
+        let ctx = null;
+        let out = null;
+        let sources = [];
+        let active = 0;
+        let lastSwitch = 0;
+        let fadeStart = 0;
+        let targetEl = null;
+        let target = null;
+        let tile = null;
+        let tileVal = -1;
+        let waiters = [];
+
+        const hasSource = () => sources.length > 0;
+
+        function waitForSource(ms) {
+            if (hasSource()) return Promise.resolve(true);
+            return new Promise(res => {
+                const t = setTimeout(() => res(false), ms || 8000);
+                waiters.push(() => { clearTimeout(t); res(true); });
+            });
+        }
+
+        function dims(w, h) {
+            if (target) return [target.w, target.h];
+            const s = Math.min(1, CFG.longEdge / Math.max(w, h));
+            return [
+                Math.max(2, Math.round(w * s / 2) * 2),
+                Math.max(2, Math.round(h * s / 2) * 2)
+            ];
+        }
+
+        function ensureCanvas(w, h) {
+            if (canvas) return;
+            canvas = document.createElement('canvas');
+            const [cw, ch] = dims(w, h);
+            canvas.width = cw;
+            canvas.height = ch;
+            ctx = canvas.getContext('2d', { alpha: false, desynchronized: false });
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            out = canvas.captureStream(CFG.fps);
+            out.getVideoTracks().forEach(spoof);
+            log('engine', 'captureStream', 'FAKE', canvas.width + 'x' + canvas.height);
+        }
+
+        function resize(w, h) {
+            if (!canvas) return ensureCanvas(w, h);
+            const [cw, ch] = dims(w, h);
+            canvas.width = cw;
+            canvas.height = ch;
+            log('engine', 'resize', 'FAKE', cw + 'x' + ch);
+        }
+
+        function setTarget(t) {
+            target = t;
+            if (canvas && sources.length) resize(sources[0].w, sources[0].h);
+        }
+
+        function spoof(track) {
+            Object.defineProperty(track, 'label', { value: REAL_DEVICE.label });
+            track.getSettings = () => ({
+                aspectRatio: canvas.width / canvas.height,
+                colorTemperature: 0,
+                deviceId: REAL_DEVICE.id,
+                exposureCompensation: 0,
+                exposureMode: 'continuous',
+                exposureTime: 0,
+                facingMode: 'user',
+                focusDistance: 0,
+                focusMode: 'continuous',
+                frameRate: CFG.fps,
+                groupId: REAL_DEVICE.groupId,
+                height: canvas.height,
+                width: canvas.width
+            });
+            track.getCapabilities = () => ({
+                aspectRatio: { min: 0.5, max: 2, step: 0.01 },
+                deviceId: REAL_DEVICE.id,
+                facingMode: ['user', 'environment'],
+                focusMode: ['continuous', 'manual'],
+                frameRate: { min: 1, max: 30, step: 1 },
+                height: { max: 1080, min: 240, step: 1 },
+                width: { max: 1920, min: 320, step: 1 },
+                resizeMode: ['none', 'crop-and-scale']
+            });
+        }
+
+        function getNoiseTile(intensity) {
+            if (tile && tileVal === intensity) return tile;
+            const size = 256;
+            const off = document.createElement('canvas');
+            off.width = size;
+            off.height = size;
+            const o = off.getContext('2d');
+            const data = o.createImageData(size, size);
+            const alpha = clamp(Math.round(intensity * 2.2), 0, 255);
+            for (let i = 0; i < data.data.length; i += 4) {
+                const v = (Math.random() * 255) | 0;
+                data.data[i] = v;
+                data.data[i + 1] = v;
+                data.data[i + 2] = v;
+                data.data[i + 3] = alpha;
+            }
+            o.putImageData(data, 0, 0);
+            tile = off;
+            tileVal = intensity;
+            return tile;
+        }
+
+        function paintNoise(W, H) {
+            const src = getNoiseTile(state.noise);
+            const sx = (Math.random() * 128) | 0;
+            const sy = (Math.random() * 128) | 0;
+            for (let x = -sx; x < W; x += 256) {
+                for (let y = -sy; y < H; y += 256) ctx.drawImage(src, x, y);
+            }
+        }
+
+        function drawSource(s, W, H) {
+            const el = s.el;
+            if (s.video) {
+                if (el.readyState < 2) return;
+            } else if (!el.complete || !el.naturalWidth) return;
+            const sw = s.w || 1;
+            const sh = s.h || 1;
+            const scale = Math.max(W / sw, H / sh);
+            const dw = sw * scale;
+            const dh = sh * scale;
+            ctx.drawImage(el, (W - dw) / 2, (H - dh) / 2, dw, dh);
+        }
+
+        function loop(now) {
+            raf = requestAnimationFrame(loop);
+            if (!ctx || !sources.length) return;
+            if (now - lastDraw < 1000 / CFG.fps - 1) return;
+            lastDraw = now;
+
+            const W = canvas.width;
+            const H = canvas.height;
+            const t = now / 1000;
+
+            let moved = false;
+            if (DIR.up) { state.y -= 2; moved = true; }
+            if (DIR.down) { state.y += 2; moved = true; }
+            if (DIR.left) { state.x -= 2; moved = true; }
+            if (DIR.right) { state.x += 2; moved = true; }
+            if (moved) {
+                clampOffsets();
+                if (onOffsetChange) onOffsetChange();
+            }
+
+            let next = null;
+            let k = 0;
+            if (sources.length > 1) {
+                if (!fadeStart && now - lastSwitch > CFG.holdMs) fadeStart = now;
+                if (fadeStart) {
+                    k = Math.min(1, (now - fadeStart) / CFG.fadeMs);
+                    next = sources[(active + 1) % sources.length];
+                    if (k >= 1) {
+                        active = (active + 1) % sources.length;
+                        fadeStart = 0;
+                        lastSwitch = now;
+                        next = null;
+                        k = 0;
+                    }
+                }
+            }
+
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, W, H);
+
+            const live = state.liveMove;
+            const breathe = live ? 1 + Math.sin(t * 0.9) * 0.006 : 1;
+            const amp = live ? 3 * (W / 720) : 0;
+            const dx = live ? Math.sin(t * 0.73) * amp + Math.sin(t * 1.9) * amp * 0.35 : 0;
+            const dy = live ? Math.cos(t * 0.61) * amp + Math.cos(t * 1.4) * amp * 0.3 : 0;
+            const rot = live ? Math.sin(t * 0.47) * 0.0015 : 0;
+
+            const cw = (targetEl && targetEl.clientWidth) || W;
+            const ch = (targetEl && targetEl.clientHeight) || H;
+
+            ctx.save();
+            ctx.translate(W / 2, H / 2);
+            ctx.rotate(rot);
+            ctx.translate(-W / 2, -H / 2);
+            ctx.translate(
+                Math.round(W / 2 + dx + state.x * (W / cw)),
+                Math.round(H / 2 + dy + state.y * (H / ch))
+            );
+            ctx.scale(state.zoom * breathe, state.zoom * breathe);
+            ctx.translate(-W / 2, -H / 2);
+            drawSource(sources[active], W, H);
+            if (next) {
+                ctx.globalAlpha = k;
+                drawSource(next, W, H);
+                ctx.globalAlpha = 1;
+            }
+            ctx.restore();
+
+            if (live) {
+                const flicker = (0.012 + Math.sin(t * 3.1) * 0.008).toFixed(4);
+                ctx.fillStyle = 'rgba(255,255,255,' + flicker + ')';
+                ctx.fillRect(0, 0, W, H);
+            }
+            if (state.noise > 0) paintNoise(W, H);
+        }
+
+        function start() {
+            cancelAnimationFrame(raf);
+            lastSwitch = performance.now();
+            fadeStart = 0;
+            raf = requestAnimationFrame(loop);
+        }
+
+        function teardown() {
+            cancelAnimationFrame(raf);
+            raf = 0;
+            for (const s of sources) {
+                if (s.video) {
+                    s.el.pause();
+                    s.el.removeAttribute('src');
+                }
+                URL.revokeObjectURL(s.url);
+            }
+            sources = [];
+            active = 0;
+        }
+
+        async function load(files) {
+            teardown();
+            const myGen = ++gen;
+
+            for (const file of Array.from(files).slice(0, CFG.maxSources)) {
+                const url = URL.createObjectURL(file);
+                if (file.type.startsWith('video/')) {
+                    const v = document.createElement('video');
+                    v.src = url;
+                    v.loop = true;
+                    v.muted = true;
+                    v.playsInline = true;
+                    v.preload = 'auto';
+                    await new Promise(r => {
+                        v.onloadeddata = r;
+                        v.onerror = r;
+                        setTimeout(r, 4000);
+                    });
+                    await v.play().catch(() => {});
+                    if (myGen !== gen) return;
+                    sources.push({ el: v, w: v.videoWidth || 720, h: v.videoHeight || 1280, video: true, url });
+                } else {
+                    const img = new Image();
+                    img.src = url;
+                    await img.decode().catch(() => {});
+                    if (myGen !== gen) return;
+                    sources.push({ el: img, w: img.naturalWidth || 720, h: img.naturalHeight || 1280, video: false, url });
+                }
+            }
+
+            if (!sources.length) return;
+            resize(sources[0].w, sources[0].h);
+            active = 0;
+            start();
+            attach();
+            waiters.splice(0).forEach(fn => fn());
+        }
+
+        function clear() {
+            gen++;
+            teardown();
+        }
+
+        function nudgeSwitch() {
+            if (sources.length < 2) {
+                log('engine', 'nudgeSwitch', 'SKIP', 'fonte única');
+                return;
+            }
+            fadeStart = performance.now() - (CFG.fadeMs - CFG.fastFade);
+            log('engine', 'nudgeSwitch', 'FAKE', 'corte rápido');
+        }
+
+        async function requestStream() {
+            if (!hasSource() && !(await waitForSource(8000))) return null;
+            if (!out) return null;
+            const tracks = [];
+            for (const track of out.getVideoTracks()) {
+                if (track.readyState !== 'live') continue;
+                try {
+                    const clone = track.clone();
+                    spoof(clone);
+                    tracks.push(clone);
+                } catch (_) {}
+            }
+            return tracks.length ? new MediaStream(tracks) : null;
+        }
+
+        function attach() {
+            const found = document.querySelector(CFG.mediaSelector);
+            if (!found) return;
+            targetEl = found;
+            if (found.tagName === 'VIDEO') {
+                found.style.transform = 'none';
+                if (out && found.srcObject !== out) {
+                    found.srcObject = out;
+                    found.play().catch(() => {});
+                }
+            }
+        }
+
+        function syncFallback() {
+            if (!targetEl || targetEl.tagName === 'VIDEO') return;
+            targetEl.style.transformOrigin = 'center center';
+            targetEl.style.transform = `translate(${state.x}px, ${state.y}px) scale(${state.zoom})`;
+        }
+
+        return {
+            hasSource, load, clear, requestStream, attach, syncFallback,
+            nudgeSwitch, setTarget
+        };
+    })();
+
+    const DIR = { up: false, down: false, left: false, right: false };
+
+    /* ===================== CLASS REWRITE ===================== */
+    function installClassRewrite() {
+        function apply(node) {
+            if (!node || node.nodeType !== 1) return;
+            for (const [oldC, newC] of CFG.classMap) {
+                const olds = oldC.split(' ');
+                if (!olds.some(c => node.classList.contains(c))) continue;
+                node.classList.remove(...olds);
+                node.classList.add(...newC.split(' '));
+            }
+        }
+
+        function deep(node) {
+            apply(node);
+            if (!node.querySelectorAll) return;
+            for (const [oldC] of CFG.classMap) {
+                node.querySelectorAll('.' + oldC.split(' ').join('.')).forEach(apply);
+            }
+            if (node.shadowRoot) deep(node.shadowRoot);
+        }
+
+        new MutationObserver(records => {
+            for (const r of records) {
+                for (const n of r.addedNodes) deep(n);
+            }
+        }).observe(document.documentElement, { childList: true, subtree: true });
+
+        deep(document.documentElement);
+    }
+
+    /* ===================== UI ===================== */
+    const CSS = `
+        :host { all: initial; }
+        .panel {
+            width: 200px;
+            max-height: calc(100vh - 24px);
+            max-height: calc(100dvh - 24px);
+            overflow-y: auto;
+            overscroll-behavior: contain;
+            -webkit-overflow-scrolling: touch;
+            overflow-anchor: none;
+            box-sizing: border-box;
+            display: flex;
+            flex-direction: column;
+            padding: 8px;
+            background: rgba(17,24,32,.94);
+            border: 1px solid rgba(0,229,255,.25);
+            border-radius: 14px;
+            color: #e8edf2;
+            font: 12px/1.3 'DM Sans', sans-serif;
+            box-shadow: 0 14px 32px rgba(0,0,0,.45);
+            backdrop-filter: blur(8px);
+        }
+        .panel.mini { width: 46px; padding: 6px; }
+        @media (max-width: 520px) {
+            .panel { width: min(calc(100vw - 20px), 330px); }
+        }
+        .head {
+            display: flex; align-items: center; justify-content: space-between; gap: 4px;
+            padding: 5px 7px; margin-bottom: 6px; flex-shrink: 0;
+            background: rgba(0,229,255,.08);
+            border: 1px solid rgba(0,229,255,.2);
+            border-radius: 9px;
+            cursor: grab; user-select: none; touch-action: none;
+        }
+        .head:active { cursor: grabbing; }
+        .panel.mini .head { justify-content: center; margin-bottom: 0; }
+        .brand {
+            color: #00e5ff; font-weight: 800; font-size: 10px; text-decoration: none;
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .panel.mini .brand { display: none; }
+        .min {
+            border: 0; background: transparent; color: #00e5ff;
+            font-weight: 800; font-size: 11px; line-height: 1; padding: 0 2px; cursor: pointer;
+        }
+        .btn {
+            width: 100%; box-sizing: border-box; cursor: pointer;
+            font-family: inherit; font-weight: 800; line-height: 1.2;
+            user-select: none; -webkit-tap-highlight-color: transparent;
+            transition: transform .14s, filter .16s, background .16s, border-color .16s;
+        }
+        .btn:hover { filter: brightness(1.08); }
+        .btn:active { transform: scale(.97); }
+        .pick {
+            margin-top: 2px; padding: 9px 10px; border: 0; border-radius: 10px;
+            background: linear-gradient(135deg,#00ff88,#00b060); color: #04121a; font-size: 11px;
+        }
+        .del {
+            margin-top: 6px; padding: 7px 8px; display: none; border-radius: 10px;
+            border: 1px solid rgba(255,68,102,.35); background: rgba(255,68,102,.14);
+            color: #ff4466; font-weight: 700; font-size: 11px;
+        }
+        .box {
+            margin-top: 8px; padding: 8px; border-radius: 10px;
+            background: #161e28; border: 1px solid rgba(0,229,255,.16);
+        }
+        .joy { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+        .joyhead { width: 100%; display: flex; justify-content: space-between; font-size: 10px; font-weight: 700; color: #b8c4cf; }
+        .coord { color: #00e5ff; font-variant-numeric: tabular-nums; }
+        .padwrap { position: relative; width: 140px; height: 140px; display: flex; align-items: center; justify-content: center; }
+        .pad {
+            position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%);
+            width: 84px; height: 84px; border-radius: 50%;
+            background: radial-gradient(circle at center, rgba(0,229,255,.12) 0%, #111820 75%);
+            border: 1px solid rgba(0,229,255,.3);
+            touch-action: none; user-select: none; cursor: grab;
+        }
+        .knob {
+            position: absolute; left: 50%; top: 50%; width: 28px; height: 28px;
+            margin: -14px 0 0 -14px; border-radius: 50%;
+            background: linear-gradient(135deg,#00e5ff,#0099cc);
+            border: 2px solid #e8edf2; box-shadow: 0 4px 12px rgba(0,229,255,.35);
+            pointer-events: none;
+        }
+        .dir {
+            position: absolute; width: 24px; height: 24px; padding: 0;
+            border-radius: 6px; border: 1px solid rgba(0,229,255,.4);
+            background: rgba(0,229,255,.12); color: #00e5ff;
+            font-weight: 800; font-size: 11px; cursor: pointer; touch-action: none;
+            transition: background .1s, transform .1s;
+        }
+        .dir.up { top: 0; left: 50%; transform: translateX(-50%); }
+        .dir.down { bottom: 0; left: 50%; transform: translateX(-50%); }
+        .dir.left { top: 50%; left: 0; transform: translateY(-50%); }
+        .dir.right { top: 50%; right: 0; transform: translateY(-50%); }
+        .dir.on { background: rgba(0,229,255,.35); }
+        .ghost {
+            width: 100%; margin-top: 6px; padding: 6px 8px; border-radius: 8px;
+            border: 1px solid rgba(0,229,255,.25); background: rgba(0,229,255,.08);
+            color: #00e5ff; font-weight: 700; font-size: 10px;
+        }
+        .row {
+            margin-top: 7px; padding: 6px 8px; border-radius: 9px;
+            background: #161e28; border: 1px solid rgba(0,229,255,.12);
+            display: flex; align-items: center; justify-content: space-between; gap: 6px;
+        }
+        .left { display: flex; align-items: center; gap: 5px; }
+        .lbl { font-size: 10px; font-weight: 600; color: #c9d3dc; }
+        .pill { font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 999px; }
+        .sw {
+            position: relative; width: 34px; height: 18px; flex-shrink: 0;
+            border-radius: 999px; padding: 0; cursor: pointer;
+            transition: background .16s, border-color .16s;
+        }
+        .swknob {
+            position: absolute; top: 2px; left: 2px; width: 12px; height: 12px;
+            border-radius: 50%; transition: transform .16s, background .16s;
+        }
+        .ctrl { margin-top: 7px; padding: 6px 7px; border-radius: 9px; background: #161e28; border: 1px solid rgba(0,229,255,.12); }
+        .ctop { display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 10px; font-weight: 700; color: #b8c4cf; }
+        .cval { color: #00e5ff; font-variant-numeric: tabular-nums; }
+        .cgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+        .step {
+            min-height: 28px; padding: 4px 0; border-radius: 8px; font-size: 14px; font-weight: 800;
+            background: #111820; color: #e8edf2; border: 1px solid rgba(0,229,255,.22);
+        }
+        .step.plus { background: rgba(0,229,255,.14); color: #00e5ff; border-color: rgba(0,229,255,.35); }
+        .status { margin-top: 7px; font-size: 9px; color: #8b99a8; text-align: center; font-variant-numeric: tabular-nums; }
+        .foot {
+            display: block; margin-top: 7px; padding-top: 6px;
+            border-top: 1px solid rgba(0,229,255,.22);
+            text-align: center; font: 800 11px/1.2 sans-serif;
+            letter-spacing: .04em; color: #00e5ff;
+        }
+        .log { margin-top: 6px; max-height: 110px; overflow-y: auto; font: 9px/1.35 ui-monospace, monospace; border: 1px solid rgba(0,229,255,.12); border-radius: 8px; padding: 4px; background: #0d1319; }
+        .logbar { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; gap: 4px; }
+        .logbar .ghost { width: auto; margin: 0; padding: 8px 10px; font-size: 11px; }
+        .logbar .btns { display: flex; gap: 4px; }
+        .logline { padding: 1px 2px; word-break: break-all; border-radius: 3px; }
+        .logline.block, .logline.fake { color: #ffb86b; }
+        .logline.pass { color: #7de2a0; }
+        .logline.resp { color: #9fb4c4; }
+        .logline.body, .logline.size { color: #c9b6ff; }
+        .logline.err, .logline.skip { color: #ff4466; }
+        .ov { position: fixed; inset: 0; z-index: 5; display: flex; flex-direction: column; gap: 6px; padding: 10px; background: rgba(8,12,16,.97); }
+        .ov textarea { flex: 1; width: 100%; box-sizing: border-box; resize: none; background: #0d1319; color: #cfe3ee; border: 1px solid rgba(0,229,255,.2); border-radius: 8px; padding: 8px; font: 10px/1.4 ui-monospace, monospace; }
+        .ovbar { display: flex; gap: 6px; }
+        .ovbar .ghost { flex: 1; width: auto; margin: 0; padding: 10px 8px; font-size: 11px; }
+        .panel.mini .foot, .panel.mini .box, .panel.mini .row, .panel.mini .ctrl, .panel.mini .log, .panel.mini .logbar { display: none; }
+    `;
+
+    function installUI() {
+        const host = document.createElement('div');
+        host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;';
+        host.style.top = (state.top === null ? 10 : state.top) + 'px';
+        host.style.left = state.left === null ? 'auto' : state.left + 'px';
+        if (state.left === null) host.style.right = '10px';
+        document.documentElement.appendChild(host);
+
+        const root = host.attachShadow({ mode: 'closed' });
+        const styleEl = document.createElement('style');
+        styleEl.textContent = CSS;
+        root.appendChild(styleEl);
+
+        const h = (tag, cls, text) => {
+            const el = document.createElement(tag);
+            if (cls) el.className = cls;
+            if (text != null) el.textContent = text;
+            return el;
+        };
+
+        const panel = h('div', 'panel' + (state.minimized ? ' mini' : ''));
+
+        const head = h('div', 'head');
+        const brand = h('a', 'brand', 'brycelarkin.xyz');
+        brand.href = 'https://brycelarkin.xyz';
+        brand.target = '_blank';
+        brand.rel = 'noopener noreferrer';
+        brand.addEventListener('click', e => e.stopPropagation());
+        const minBtn = h('button', 'min', state.minimized ? '▸' : '▾');
+        minBtn.type = 'button';
+        head.append(brand, minBtn);
+        panel.appendChild(head);
+
+        let drag = null;
+        head.addEventListener('pointerdown', e => {
+            if (e.target === minBtn) return;
+            const r = host.getBoundingClientRect();
+            drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+            head.setPointerCapture(e.pointerId);
+        });
+        head.addEventListener('pointermove', e => {
+            if (!drag) return;
+            const left = clamp(e.clientX - drag.dx, 0, innerWidth - 60);
+            const top = clamp(e.clientY - drag.dy, 0, innerHeight - 40);
+            host.style.right = 'auto';
+            host.style.left = left + 'px';
+            host.style.top = top + 'px';
+            state.left = left;
+            state.top = top;
+        });
+        head.addEventListener('pointerup', () => { if (drag) { drag = null; save(); } });
+
+        function toggleMin() {
+            state.minimized = !state.minimized;
+            panel.classList.toggle('mini', state.minimized);
+            minBtn.textContent = state.minimized ? '▸' : '▾';
+            save();
+        }
+        head.addEventListener('click', e => { if (e.target !== brand) toggleMin(); });
+        minBtn.addEventListener('click', e => { e.stopPropagation(); toggleMin(); });
+
+        const pick = h('button', 'btn pick', '⊕ Selecionar Foto/Vídeo');
+        pick.type = 'button';
+        const del = h('button', 'btn del', '✕ Excluir');
+        del.type = 'button';
+        const status = h('div', 'status', 'sem mídia');
+
+        const setStatus = txt => { status.textContent = txt; };
+
+        pick.addEventListener('click', () => {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = 'image/*,video/*';
+            input.multiple = true;
+            input.addEventListener('change', async () => {
+                if (!input.files || !input.files.length) return;
+                setStatus('carregando…');
+                pick.textContent = '…';
+                await Engine.load(input.files);
+                const n = input.files.length;
+                pick.textContent = '✓ ' + (n > 1 ? n + ' fontes' : 'Fonte pronta');
+                del.style.display = 'block';
+                setStatus('fonte: ' + n + ' | ' + CFG.fps + 'fps' + (n < 2 ? ' — use 2+ p/ liveness' : ''));
+            });
+            input.click();
+        });
+
+        del.addEventListener('click', () => {
+            Engine.clear();
+            pick.textContent = '⊕ Selecionar Foto/Vídeo';
+            del.style.display = 'none';
+            setStatus('sem mídia');
+        });
+
+        panel.append(pick, del);
+
+        const joy = h('div', 'box joy');
+        const joyHead = h('div', 'joyhead');
+        const coord = h('span', 'coord', '0, 0');
+        joyHead.append(h('span', null, '❖ Joystick'), coord);
+        const padWrap = h('div', 'padwrap');
+        const pad = h('div', 'pad');
+        const knob = h('div', 'knob');
+        pad.appendChild(knob);
+        padWrap.appendChild(pad);
+
+        for (const [label, key] of [['▲', 'up'], ['▼', 'down'], ['◄', 'left'], ['►', 'right']]) {
+            const b = h('button', 'dir ' + key, label);
+            b.type = 'button';
+            const off = () => { DIR[key] = false; b.classList.remove('on'); };
+            b.addEventListener('pointerdown', e => {
+                e.preventDefault();
+                DIR[key] = true;
+                b.classList.add('on');
+            });
+            b.addEventListener('pointerup', off);
+            b.addEventListener('pointercancel', off);
+            b.addEventListener('pointerleave', off);
+            padWrap.appendChild(b);
+        }
+
+        joy.append(joyHead, padWrap);
+
+        let dragging = false;
+
+        function paintKnob() {
+            const m = maxOffset();
+            const dx = m > 0 ? (state.x / m) * MAXR : 0;
+            const dy = m > 0 ? (state.y / m) * MAXR : 0;
+            knob.style.transform = `translate(${dx}px, ${dy}px)`;
+            coord.textContent = `${Math.round(state.x)}, ${Math.round(state.y)}`;
+            Engine.syncFallback();
+        }
+
+        onOffsetChange = paintKnob;
+
+        function fromPointer(cx, cy) {
+            const r = pad.getBoundingClientRect();
+            let dx = cx - (r.left + r.width / 2);
+            let dy = cy - (r.top + r.height / 2);
+            const d = Math.hypot(dx, dy);
+            if (d > MAXR) {
+                dx = (dx / d) * MAXR;
+                dy = (dy / d) * MAXR;
+            }
+            knob.style.transform = `translate(${dx}px, ${dy}px)`;
+            const m = maxOffset();
+            state.x = Math.round((dx / MAXR) * m);
+            state.y = Math.round((dy / MAXR) * m);
+            coord.textContent = `${state.x}, ${state.y}`;
+            Engine.syncFallback();
+        }
+
+        pad.addEventListener('pointerdown', e => {
+            dragging = true;
+            pad.setPointerCapture(e.pointerId);
+            pad.style.cursor = 'grabbing';
+            fromPointer(e.clientX, e.clientY);
+        });
+        pad.addEventListener('pointermove', e => { if (dragging) fromPointer(e.clientX, e.clientY); });
+        pad.addEventListener('pointerup', () => { dragging = false; pad.style.cursor = 'grab'; save(); });
+        pad.addEventListener('pointercancel', () => { dragging = false; pad.style.cursor = 'grab'; });
+
+        const reset = h('button', 'ghost', '⊙ Reset Joy');
+        reset.type = 'button';
+        reset.addEventListener('click', () => {
+            state.x = 0;
+            state.y = 0;
+            knob.style.transition = 'transform .2s ease';
+            paintKnob();
+            setTimeout(() => { knob.style.transition = ''; }, 220);
+            save();
+        });
+        joy.appendChild(reset);
+        panel.appendChild(joy);
+
+        function toggleRow(labelText, key) {
+            const row = h('div', 'row');
+            const left = h('div', 'left');
+            const lbl = h('span', 'lbl', labelText);
+            const pill = h('span', 'pill');
+            left.append(lbl, pill);
+
+            const sw = h('button', 'sw');
+            sw.type = 'button';
+            const swk = h('span', 'swknob');
+            sw.appendChild(swk);
+
+            function render() {
+                const on = Boolean(state[key]);
+                sw.setAttribute('aria-pressed', String(on));
+                pill.textContent = on ? 'ON' : 'OFF';
+                pill.style.color = on ? '#00ff88' : '#ff4466';
+                pill.style.background = on ? 'rgba(0,255,136,.14)' : 'rgba(255,68,102,.14)';
+                pill.style.border = on ? '1px solid rgba(0,255,136,.35)' : '1px solid rgba(255,68,102,.35)';
+                sw.style.background = on ? 'rgba(0,229,255,.25)' : 'rgba(255,255,255,.08)';
+                sw.style.border = on ? '1px solid rgba(0,229,255,.55)' : '1px solid rgba(255,255,255,.2)';
+                swk.style.background = on ? '#00e5ff' : '#8b99a8';
+                swk.style.transform = on ? 'translateX(16px)' : 'translateX(0)';
+            }
+
+            sw.addEventListener('click', () => {
+                state[key] = !state[key];
+                render();
+                save();
+            });
+
+            render();
+            row.append(left, sw);
+            return row;
+        }
+
+        panel.append(toggleRow('📊 Telemetria', 'telemetry'));
+        panel.append(toggleRow('🛡 Bloquear análise', 'verification'));
+        panel.append(toggleRow('🔑 Fingerprint', 'fingerprint'));
+        panel.append(toggleRow('🔬 Sniff', 'sniff'));
+        panel.append(toggleRow('⏳ Espera longa', 'extendWait'));
+        panel.append(toggleRow('◎ Mov. Viva', 'liveMove'));
+        panel.append(toggleRow('🎥 getUserMedia', 'hijackGUM'));
+
+        function stepper(icon, label, min, max, step, get, set) {
+            const box = h('div', 'ctrl');
+            const top = h('div', 'ctop');
+            const val = h('span', 'cval');
+            top.append(h('span', null, icon + ' ' + label), val);
+            const grid = h('div', 'cgrid');
+
+            const minus = h('button', 'btn step', '−');
+            minus.type = 'button';
+            const plus = h('button', 'btn step plus', '+');
+            plus.type = 'button';
+
+            function render() {
+                const v = get();
+                val.textContent = step < 1 ? v.toFixed(2) : String(v);
+            }
+
+            function apply(next) {
+                const v = clamp(Math.round(next / step) * step, min, max);
+                set(step < 1 ? Number(v.toFixed(2)) : v);
+                render();
+                paintKnob();
+                save();
+            }
+
+            minus.addEventListener('click', () => apply(get() - step));
+            plus.addEventListener('click', () => apply(get() + step));
+
+            render();
+            grid.append(minus, plus);
+            box.append(top, grid);
+            return box;
+        }
+
+        panel.append(stepper('🔍', 'Zoom', 1, 2, 0.05,
+            () => state.zoom,
+            v => { state.zoom = v; clampOffsets(); }));
+
+        panel.append(stepper('✦', 'Ruído', 0, 40, 1,
+            () => state.noise,
+            v => { state.noise = v; }));
+
+        const dump = () => LOG.map(l => `${l.t} ${l.kind} ${l.decision} ${l.url} ${l.extra || ''}`).join('\n');
+
+        async function copyText(text) {
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(text);
+                    setStatus('copiado');
+                    return;
+                }
+            } catch (_) {}
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                ta.setSelectionRange(0, text.length);
+                const ok = document.execCommand('copy');
+                ta.remove();
+                if (ok) { setStatus('copiado'); return; }
+            } catch (_) {}
+            if (navigator.share) {
+                try {
+                    await navigator.share({ title: 'log sabiox7', text });
+                    setStatus('enviado');
+                    return;
+                } catch (_) {}
+            }
+            openLog(true);
+            setStatus('texto selecionado — toque longo e Copiar');
+        }
+
+        function openLog(auto) {
+            if (root.querySelector('.ov')) return;
+            const ov = h('div', 'ov');
+            const ta = document.createElement('textarea');
+            ta.readOnly = true;
+            ta.value = dump() || '(vazio)';
+
+            const bar = h('div', 'ovbar');
+            const cp = h('button', 'ghost', '⧉ Copiar tudo');
+            cp.type = 'button';
+            cp.addEventListener('click', () => copyText(ta.value));
+
+            const sel = h('button', 'ghost', '▭ Selecionar');
+            sel.type = 'button';
+            sel.addEventListener('click', () => { ta.focus(); ta.select(); });
+
+            const cl = h('button', 'ghost', '✕ Fechar');
+            cl.type = 'button';
+            cl.addEventListener('click', () => ov.remove());
+
+            bar.append(cp, sel, cl);
+            ov.append(bar, ta);
+            root.appendChild(ov);
+            setTimeout(() => {
+                ta.focus();
+                ta.scrollTop = ta.scrollHeight;
+                if (auto) ta.select();
+            }, 60);
+        }
+
+        const logBar = h('div', 'logbar');
+        const copyBtn = h('button', 'ghost', '⧉ Copiar');
+        copyBtn.type = 'button';
+        copyBtn.addEventListener('click', () => copyText(dump()));
+
+        const expBtn = h('button', 'ghost', '⤢');
+        expBtn.type = 'button';
+        expBtn.addEventListener('click', () => openLog(false));
+
+        const clrBtn = h('button', 'ghost', '⌫');
+        clrBtn.type = 'button';
+        clrBtn.addEventListener('click', () => {
+            LOG.length = 0;
+            if (logNode) logNode.textContent = '';
+            setStatus('log limpo');
+        });
+
+        const btns = h('div', 'btns');
+        btns.append(expBtn, copyBtn, clrBtn);
+        logBar.append(h('span', 'lbl', 'log'), btns);
+
+        const logBox = h('div', 'log');
+        logNode = logBox;
+
+        panel.append(logBar, logBox);
+        panel.append(status);
+        panel.append(h('span', 'foot', 'SabioX7'));
+
+        root.appendChild(panel);
+        paintKnob();
+    }
+
+    /* ===================== BOOT ===================== */
+    installShield();
+
+    function boot() {
+        installClassRewrite();
+        installUI();
+
+        new MutationObserver(() => Engine.attach())
+            .observe(document.documentElement, { childList: true, subtree: true });
+        Engine.attach();
+    }
+
+    if (document.documentElement) boot();
+    else new MutationObserver((_, obs) => {
+        if (document.documentElement) {
+            obs.disconnect();
+            boot();
+        }
+    }).observe(document, { childList: true });
+})();
