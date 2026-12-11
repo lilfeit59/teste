@@ -1,0 +1,254 @@
+(function () {
+    'use strict';
+    if (window.__SABIOLOG) return;
+    Object.defineProperty(window, '__SABIOLOG', { value: true });
+
+    const LOG = [];
+    let node = null;
+
+    const short = u => {
+        try { return new URL(u, location.href).pathname; }
+        catch (_) { return String(u).slice(0, 70); }
+    };
+
+    function log(kind, url, decision, extra) {
+        LOG.unshift({
+            t: new Date().toLocaleTimeString('pt-BR'),
+            kind, url, decision,
+            extra: extra == null ? '' : String(extra).slice(0, 400)
+        });
+        if (LOG.length > 400) LOG.pop();
+        if (!node) return;
+        const row = document.createElement('div');
+        row.className = 'l ' + decision.toLowerCase();
+        row.textContent = `${kind} ${decision} ${short(url)}${extra ? ' ' + String(extra).slice(0, 80) : ''}`;
+        node.insertBefore(row, node.firstChild);
+        while (node.children.length > 120) node.lastChild.remove();
+    }
+
+    const NOISE = [
+        '[Header]', 'Tracking Prevention', 'aria-hidden', 'ServiceWorker',
+        'base-counter-web-bridge', 'scene-web-bridge', 'scene-web-provider',
+        'sw registered', 'is deprecated', 'Executing inline script violates',
+        'sw.js', 'preload'
+    ];
+
+    ['log', 'warn', 'error', 'info', 'debug'].forEach(level => {
+        const orig = console[level] ? console[level].bind(console) : null;
+        console[level] = function () {
+            try {
+                const text = Array.from(arguments).map(a => {
+                    if (typeof a === 'string') return a;
+                    if (a instanceof Error) return a.message;
+                    try { return JSON.stringify(a); } catch (_) { return String(a); }
+                }).join(' ').slice(0, 300);
+                if (text && !NOISE.some(n => text.includes(n))) {
+                    log('console', level, level === 'error' ? 'ERR' : 'INFO', text);
+                }
+            } catch (_) {}
+            if (orig) return orig.apply(console, arguments);
+        };
+    });
+
+    addEventListener('error', e => {
+        log('console', 'window.error', 'ERR', (e.message || '') + ' @' + String(e.filename || '').split('/').pop() + ':' + e.lineno);
+    });
+
+    addEventListener('unhandledrejection', e => {
+        log('console', 'rejection', 'ERR', (e.reason && e.reason.message) || String(e.reason));
+    });
+
+    function bodySize(body) {
+        if (!body) return '';
+        if (body instanceof FormData) {
+            const f = body.get('payload') || body.get('image') || body.get('file');
+            return 'form[' + [...body.keys()].join(',') + ']' +
+                (f && f.size ? ' ' + f.size + 'B' : '') +
+                (f && f.type ? ' ' + f.type : '');
+        }
+        if (body instanceof Blob) return (body.type || 'blob') + ' ' + body.size + 'B';
+        if (typeof body === 'string') return body.length + ' chars';
+        return '';
+    }
+
+    const OF = window.fetch;
+    window.fetch = function (input, init) {
+        let url = '';
+        try { url = typeof input === 'string' ? input : (input && input.url) || String(input); } catch (_) {}
+        const method = (init && init.method) || 'GET';
+        const size = bodySize(init && init.body);
+        log('fetch', url, 'REQ', method + (size ? ' ' + size : ''));
+        return OF.apply(this, arguments).then(
+            r => {
+                log('fetch', url, 'RESP', r.status);
+                if (r.status < 300 && /\/events|\/images|\/sessions\/status|\/notifications/.test(url)) {
+                    r.clone().text().then(t => {
+                        if (t && t.length < 1200) log('body', url, 'INFO', t);
+                    }).catch(() => {});
+                }
+                return r;
+            },
+            e => { log('fetch', url, 'ERR', e && e.message); throw e; }
+        );
+    };
+
+    const XO = XMLHttpRequest.prototype.open;
+    const XS = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (m, u) {
+        this.__u = u;
+        log('xhr', u, 'REQ', m);
+        return XO.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function (b) {
+        const inst = this;
+        inst.addEventListener('loadend', () => log('xhr', inst.__u, 'RESP', inst.status), { once: true });
+        return XS.apply(this, arguments);
+    };
+
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        const OG = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+        navigator.mediaDevices.getUserMedia = function (c) {
+            log('gum', 'getUserMedia', 'REQ', JSON.stringify(c));
+            return OG.apply(navigator.mediaDevices, arguments).then(s => {
+                s.getVideoTracks().forEach(t => log('gum', 'track', 'INFO',
+                    JSON.stringify(t.getSettings()) + ' caps=' + JSON.stringify(t.getCapabilities())));
+                return s;
+            });
+        };
+    }
+
+    if (window.RTCPeerConnection) {
+        const OA = RTCPeerConnection.prototype.addTrack;
+        RTCPeerConnection.prototype.addTrack = function () {
+            const s = OA.apply(this, arguments);
+            try { log('rtc', 'addTrack', 'INFO', JSON.stringify(s.getParameters().encodings)); } catch (_) {}
+            return s;
+        };
+        const OSP = RTCRtpSender.prototype.setParameters;
+        RTCRtpSender.prototype.setParameters = function (p) {
+            log('rtc', 'setParameters', 'REQ', JSON.stringify(p && p.encodings) + ' deg=' + (p && p.degradationPreference));
+            return OSP.apply(this, arguments);
+        };
+    }
+
+    const CSS = `
+        :host { all: initial; }
+        .p { position: fixed; right: 8px; top: 8px; width: min(calc(100vw - 16px), 340px);
+             max-height: 60dvh; display: flex; flex-direction: column; gap: 6px; padding: 8px;
+             background: rgba(10,14,19,.96); border: 1px solid rgba(0,229,255,.3);
+             border-radius: 12px; color: #dfe9f1; font: 11px/1.3 system-ui, sans-serif; z-index: 2147483647; }
+        .bar { display: flex; gap: 4px; align-items: center; }
+        .t { flex: 1; font-weight: 800; font-size: 10px; color: #00e5ff; }
+        .b { border: 1px solid rgba(0,229,255,.3); background: rgba(0,229,255,.1);
+             color: #00e5ff; border-radius: 7px; padding: 8px 10px; font-weight: 800; font-size: 11px; }
+        .lbox { flex: 1; overflow-y: auto; overscroll-behavior: contain; background: #0c1117;
+                border: 1px solid rgba(0,229,255,.12); border-radius: 7px; padding: 4px;
+                font: 9px/1.35 ui-monospace, monospace; min-height: 120px; }
+        .l { padding: 1px 2px; word-break: break-all; }
+        .req { color: #9fb4c4; } .resp { color: #7de2a0; }
+        .info { color: #c9b6ff; } .err { color: #ff4466; }
+        .ov { position: fixed; inset: 0; z-index: 5; display: flex; flex-direction: column;
+              gap: 6px; padding: 10px; background: rgba(6,9,13,.98); }
+        .ov textarea { flex: 1; width: 100%; box-sizing: border-box; resize: none;
+                       background: #0c1117; color: #cfe3ee; border: 1px solid rgba(0,229,255,.2);
+                       border-radius: 8px; padding: 8px; font: 10px/1.4 ui-monospace, monospace; }
+        .ovbar { display: flex; gap: 6px; }
+        .ovbar .b { flex: 1; padding: 11px 8px; }
+    `;
+
+    function boot() {
+        const host = document.createElement('div');
+        document.documentElement.appendChild(host);
+        const root = host.attachShadow({ mode: 'closed' });
+        const st = document.createElement('style');
+        st.textContent = CSS;
+        root.appendChild(st);
+
+        const p = document.createElement('div');
+        p.className = 'p';
+        const bar = document.createElement('div');
+        bar.className = 'bar';
+        const t = document.createElement('span');
+        t.className = 't';
+        t.textContent = 'log controle';
+        bar.appendChild(t);
+        p.appendChild(bar);
+
+        const box = document.createElement('div');
+        box.className = 'lbox';
+        node = box;
+
+        const dump = () => LOG.map(l => `${l.t} ${l.kind} ${l.decision} ${l.url} ${l.extra}`).join('\n');
+
+        async function copy(text) {
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(text);
+                    t.textContent = 'copiado';
+                    return;
+                }
+            } catch (_) {}
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                ta.setSelectionRange(0, text.length);
+                const ok = document.execCommand('copy');
+                ta.remove();
+                if (ok) { t.textContent = 'copiado'; return; }
+            } catch (_) {}
+            if (navigator.share) {
+                try { await navigator.share({ title: 'log', text }); t.textContent = 'enviado'; return; } catch (_) {}
+            }
+            open(true);
+        }
+
+        function open(auto) {
+            if (root.querySelector('.ov')) return;
+            const ov = document.createElement('div');
+            ov.className = 'ov';
+            const ta = document.createElement('textarea');
+            ta.readOnly = true;
+            ta.value = dump() || '(vazio)';
+            const ob = document.createElement('div');
+            ob.className = 'ovbar';
+            const c1 = document.createElement('button');
+            c1.className = 'b'; c1.textContent = '⧉ Copiar tudo';
+            c1.onclick = () => copy(ta.value);
+            const c2 = document.createElement('button');
+            c2.className = 'b'; c2.textContent = '▭ Selecionar';
+            c2.onclick = () => { ta.focus(); ta.select(); };
+            const c3 = document.createElement('button');
+            c3.className = 'b'; c3.textContent = '✕ Fechar';
+            c3.onclick = () => ov.remove();
+            ob.append(c1, c2, c3);
+            ov.append(ob, ta);
+            root.appendChild(ov);
+            setTimeout(() => { ta.focus(); ta.scrollTop = ta.scrollHeight; if (auto) ta.select(); }, 60);
+        }
+
+        const bc = document.createElement('button');
+        bc.className = 'b'; bc.textContent = '⧉';
+        bc.onclick = () => copy(dump());
+
+        const be = document.createElement('button');
+        be.className = 'b'; be.textContent = '⤢';
+        be.onclick = () => open(false);
+
+        const bl = document.createElement('button');
+        bl.className = 'b'; bl.textContent = '⌫';
+        bl.onclick = () => { LOG.length = 0; box.textContent = ''; };
+
+        bar.append(bc, be, bl);
+        p.append(box);
+        root.appendChild(p);
+    }
+
+    if (document.documentElement) boot();
+    else new MutationObserver((_, o) => {
+        if (document.documentElement) { o.disconnect(); boot(); }
+    }).observe(document, { childList: true });
+})();
